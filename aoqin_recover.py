@@ -313,6 +313,33 @@ def _zip_parse_cd(blob: bytes):
     return ents
 
 
+MAX_INFLATE = 2 << 30          # hard cap for any single decompressed member or stream
+MAX_PDF_STREAM = 256 << 20
+
+
+def _inflate_capped(data: bytes, wbits: int, cap: int) -> bytes:
+    """Inflate at most `cap` bytes; raise zlib.error if the output would be larger."""
+    d = zlib.decompressobj(wbits)
+    out = d.decompress(data, cap + 1)
+    if len(out) > cap or d.unconsumed_tail:
+        raise zlib.error("decompressed size exceeds limit")
+    return out
+
+
+def _safe_member_path(base: Path, name: str):
+    """Map an archive member name to a path under `base`, or None if it cannot stay there."""
+    parts = [p for p in re.split(r"[\\/]+", name) if p not in ("", ".", "..")]
+    if not parts or any(":" in p or "\0" in p for p in parts):
+        return None
+    tp = base.joinpath(*parts)
+    root = base.resolve()
+    try:
+        tp.resolve().relative_to(root)
+    except ValueError:
+        return None
+    return tp
+
+
 def _zip_extract_entry(img: Image, e: dict):
     lh = img.read(e["lho"], 30)
     if lh[:4] != b"PK\x03\x04":
@@ -326,7 +353,7 @@ def _zip_extract_entry(img: Image, e: dict):
         if e["method"] == 0:
             out = data
         elif e["method"] == 8:
-            out = zlib.decompressobj(-15).decompress(data)
+            out = _inflate_capped(data, -15, min(e["usize"] or MAX_INFLATE, MAX_INFLATE))
         else:
             return None, f"unsupported method {e['method']}"
     except zlib.error as ex:
@@ -368,6 +395,8 @@ def _zip_scan_local_headers(img: Image):
                 while not d.eof and p < img.plain_end:
                     c = img.read(p, 1 << 20)
                     raw += d.decompress(c)
+                    if len(raw) > MAX_INFLATE:
+                        raise zlib.error("decompressed size exceeds limit")
                     p += len(c) - len(d.unused_data)
                     if d.eof:
                         break
@@ -513,8 +542,10 @@ def salvage_zip(img: Image, info: dict, outdir: Path | None, cls: str) -> dict:
     if outdir is not None and rec:
         sd = outdir.with_name(outdir.name + ".salvaged")
         for n, d in rec.items():
-            safe = Path(*[p for p in Path(n).parts if p not in ("..", "/", "\\")])
-            tp = sd / safe
+            tp = _safe_member_path(sd, n)
+            if tp is None:
+                res.setdefault("skipped_unsafe_names", []).append(n)
+                continue
             tp.parent.mkdir(parents=True, exist_ok=True)
             tp.write_bytes(d)
         res["salvaged_dir"] = str(sd)
@@ -604,7 +635,7 @@ def salvage_pdf(img: Image, info: dict, outdir: Path | None) -> dict:
                 images.append((num, raw))
                 streams_ok += 1
                 continue
-            dec = zlib.decompress(raw) if b"FlateDecode" in filt else raw
+            dec = _inflate_capped(raw, 15, MAX_PDF_STREAM) if b"FlateDecode" in filt else raw
             streams_ok += 1
         except zlib.error:
             continue
